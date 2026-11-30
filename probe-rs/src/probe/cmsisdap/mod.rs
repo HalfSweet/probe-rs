@@ -26,8 +26,8 @@ use crate::{
         },
     },
     probe::{
-        DebugProbe, DebugProbeError, DebugProbeSelector, JtagChain, JtagChainAccess,
-        JtagChainState, ProbeFactory, ResetLine, WireProtocol,
+        CjtagActivation, DebugProbe, DebugProbeError, DebugProbeSelector, JtagChain,
+        JtagChainAccess, JtagChainState, ProbeFactory, ResetLine, TapState, WireProtocol,
         cmsisdap::{
             arm::CmsisDapTransport,
             commands::{
@@ -360,8 +360,38 @@ impl CmsisDap {
         })
     }
 
+    /// Reset the TAP and activate the target in the cJTAG OScan1 scan format.
+    ///
+    /// The probe runs the whole activation sequence when it gets `DAP_Connect` for the cJTAG
+    /// port. The sequence resets the TAP before it selects the scan format, so this is also how
+    /// the driver resets the TAP in cJTAG mode. A reset is not clocked through OScan1: the
+    /// firmware activates the target again when it sees one, and it counts sequences to see
+    /// it, not TCK cycles.
+    ///
+    /// The TAP is then in Run-Test/Idle, with what Test-Logic-Reset leaves in its registers.
+    /// It is parked there: `tap_state` stays Test-Logic-Reset, and every path out of that
+    /// starts with TMS low, which holds Run-Test/Idle.
+    pub(crate) fn cjtag_activate(&mut self) -> Result<(), CmsisDapError> {
+        tracing::debug!("CMSIS-DAP: cJTAG activation");
+        match commands::send_command(&mut self.device, &ConnectRequest::CJtag)? {
+            ConnectResponse::SuccessfulInitForCJTAG => {
+                self.jtag_state.tap_state = TapState::TestLogicReset;
+                Ok(())
+            }
+            _ => Err(CmsisDapError::ErrorResponse(RequestError::InitFailed {
+                protocol: self.protocol,
+            })),
+        }
+    }
+
     /// Reset JTAG state machine to Test-Logic-Reset.
+    ///
+    /// In cJTAG mode the TAP is parked: see [`Self::cjtag_activate`].
     fn jtag_ensure_test_logic_reset(&mut self) -> Result<(), CmsisDapError> {
+        if self.protocol.is_some_and(WireProtocol::is_cjtag) {
+            return self.cjtag_activate();
+        }
+
         let sequence = JtagSequence::no_capture(true, bits![0; 6])?;
         let sequences = vec![sequence];
 
@@ -575,6 +605,14 @@ impl CmsisDap {
     }
 
     fn send_swj_sequences(&mut self, request: SequenceRequest) -> Result<(), CmsisDapError> {
+        if self.protocol.is_some_and(WireProtocol::is_cjtag) {
+            // The two wires carry OScan1 packets, and raw clocks between them would break the
+            // link. There is also no SWJ-DP to switch behind it. The debug sequences send these
+            // for any JTAG probe, so the sequence is dropped and not refused.
+            tracing::trace!("Not sending an SWJ sequence in cJTAG mode");
+            return Ok(());
+        }
+
         // Ensure all pending commands are processed.
         //self.process_batch()?;
 
@@ -830,20 +868,20 @@ impl CmsisDap {
             return Ok(());
         }
 
-        let protocol: ConnectRequest = if let Some(protocol) = self.protocol {
-            if protocol.is_jtag() {
-                ConnectRequest::Jtag
-            } else {
-                ConnectRequest::Swd
-            }
-        } else {
-            ConnectRequest::DefaultPort
+        let protocol: ConnectRequest = match self.protocol {
+            Some(WireProtocol::CJtag(_)) => ConnectRequest::CJtag,
+            Some(WireProtocol::Jtag) => ConnectRequest::Jtag,
+            Some(WireProtocol::Swd) => ConnectRequest::Swd,
+            None => ConnectRequest::DefaultPort,
         };
 
         let used_protocol =
             commands::send_command(&mut self.device, &protocol).and_then(|v| match v {
                 ConnectResponse::SuccessfulInitForSWD => Ok(WireProtocol::Swd),
                 ConnectResponse::SuccessfulInitForJTAG => Ok(WireProtocol::Jtag),
+                ConnectResponse::SuccessfulInitForCJTAG => {
+                    Ok(WireProtocol::CJtag(CjtagActivation::Long))
+                }
                 ConnectResponse::InitFailed => {
                     Err(CmsisDapError::ErrorResponse(RequestError::InitFailed {
                         protocol: self.protocol,
@@ -855,9 +893,14 @@ impl CmsisDap {
         tracing::info!("Using protocol {}", used_protocol);
         self.protocol = Some(used_protocol);
 
+        if used_protocol.is_cjtag() {
+            // The probe ran the activation, which parks the TAP.
+            self.jtag_state.tap_state = TapState::TestLogicReset;
+        }
+
         // If operating under JTAG, try to bring the JTAG machinery out of reset. Ignore errors
         // since not all probes support this.
-        if matches!(self.protocol, Some(WireProtocol::Jtag)) {
+        if used_protocol.is_jtag() {
             commands::send_command(
                 &mut self.device,
                 &SWJPinsRequestBuilder::new().ntrst(true).build(),
@@ -1014,7 +1057,7 @@ impl DebugProbe for CmsisDap {
             match_retry: 0,
         })?;
 
-        if self.active_protocol() == Some(WireProtocol::Jtag) {
+        if self.active_protocol().is_some_and(WireProtocol::is_jtag) {
             // no-op: we configure JTAG in debug_port_setup,
             // because that is where we execute the SWJ-DP Switch Sequence
             // to ensure the debug port is ready for JTAG signals,
@@ -1060,6 +1103,12 @@ impl DebugProbe for CmsisDap {
         match protocol {
             WireProtocol::Jtag if self.capabilities.jtag_implemented => {
                 self.protocol = Some(WireProtocol::Jtag);
+                Ok(())
+            }
+            // The firmware has one activation sequence, the long form unless it was built
+            // otherwise, and takes no choice of it.
+            WireProtocol::CJtag(CjtagActivation::Long) if self.capabilities.cjtag_implemented => {
+                self.protocol = Some(protocol);
                 Ok(())
             }
             WireProtocol::Swd if self.capabilities.swd_implemented => {
@@ -1118,6 +1167,16 @@ impl DebugProbe for CmsisDap {
         self: Box<Self>,
         sequence: Arc<dyn ArmDebugSequence>,
     ) -> Result<Box<dyn ArmDebugInterface + 'probe>, (Box<dyn DebugProbe>, ArmError)> {
+        if self.protocol.is_some_and(WireProtocol::is_cjtag) {
+            // The accesses run as DPACC and APACC scans, through `DAP_JTAG_Sequence`. The
+            // cJTAG `DAP_Transfer` of the firmware this was written against does not select
+            // the IR before a write (cherry-embedded/CherryDAP#92).
+            let settings = SwdProbe::swd_settings(self.as_ref());
+            return Ok(ArmCommunicationInterface::create_jtag(
+                self, settings, sequence, true,
+            ));
+        }
+
         Ok(ArmCommunicationInterface::create(
             Box::new(CmsisDapTransport(self)),
             sequence,
@@ -1147,7 +1206,7 @@ impl DebugProbe for CmsisDap {
 
     fn try_as_swd_probe(self: Box<Self>) -> Result<Box<dyn SwdProbe>, Box<dyn DebugProbe>> {
         match self.protocol {
-            Some(WireProtocol::Jtag) => Err(self.into_probe()),
+            Some(protocol) if protocol.is_jtag() => Err(self.into_probe()),
             _ => Ok(self),
         }
     }
@@ -1323,7 +1382,7 @@ mod tcp_address_tests {
 #[cfg(test)]
 mod tests {
     use std::sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     };
 
@@ -1332,11 +1391,17 @@ mod tests {
         fake::{FakeProbe, Reply, standard_reply},
         ignore_unknown_command,
     };
-    use super::commands::{Request, general::info::PacketSizeCommand};
+    use super::commands::{
+        Request, general::info::PacketSizeCommand, jtag::decoder::decode_request,
+    };
     use super::{
         CapabilitiesCommand, CmsisDap, HostStatusResponse, PacketCountCommand, VendorCommandId,
     };
-    use crate::probe::DebugProbeError;
+    use crate::probe::{
+        BitSequence, CjtagActivation, DebugProbe, DebugProbeError, JtagProbe, TapState,
+        WireProtocol,
+        jtag::{FullTapState, JtagBatch},
+    };
 
     const VENDOR_COMMAND: VendorCommandId = VendorCommandId::new(0x8F).unwrap();
 
@@ -1531,5 +1596,162 @@ mod tests {
         let _dap = CmsisDap::new_from_device(CmsisDapDevice::Fake(probe.clone())).unwrap();
         let usb_timeout = probe.lock().unwrap().usb_timeout;
         assert_eq!(usb_timeout, DEFAULT_USB_TIMEOUT);
+    }
+
+    const CJTAG: WireProtocol = WireProtocol::CJtag(CjtagActivation::Long);
+
+    /// A probe that announces cJTAG, takes any port, and captures nothing.
+    fn cjtag_dap() -> (CmsisDap, Arc<Mutex<FakeProbe>>) {
+        let probe = FakeProbe::shared(64, |command| match command {
+            // SWD and JTAG, and the cJTAG bit in the second info byte.
+            [0x00, 0xF0, ..] => Reply::Now(vec![0x00, 0x02, 0x03, 0x02]),
+            [0x02, port, ..] => Reply::Now(vec![0x02, *port]),
+            [0x10, ..] => Reply::Now(vec![0x10, 0x00]),
+            [0x14, ..] => Reply::Now(vec![0x14, 0x00]),
+            _ => standard_reply(command, 64, 4),
+        });
+        let dap = CmsisDap::new_from_device(CmsisDapDevice::Fake(probe.clone())).unwrap();
+        (dap, probe)
+    }
+
+    /// Follows the TAP through what the probe was sent: a connect to the cJTAG port leaves it
+    /// in Run-Test/Idle, and a JTAG sequence clocks it. Returns the ports of the connects, the
+    /// state at the end, and whether a sequence clocked the TAP into Test-Logic-Reset.
+    fn follow_cjtag_tap(probe: &Arc<Mutex<FakeProbe>>) -> (Vec<u8>, FullTapState, bool) {
+        let mut ports = Vec::new();
+        let mut state = FullTapState::TestLogicReset;
+        let mut clocked_reset = false;
+        for command in &probe.lock().unwrap().sent {
+            match command[0] {
+                0x02 => {
+                    ports.push(command[1]);
+                    state = FullTapState::RunTestIdle;
+                }
+                0x14 => {
+                    for (tms, ..) in decode_request(&command[1..]) {
+                        state = state.step(tms);
+                        clocked_reset |= state == FullTapState::TestLogicReset;
+                    }
+                }
+                _ => {}
+            }
+        }
+        (ports, state, clocked_reset)
+    }
+
+    #[test]
+    fn cjtag_is_selected_only_on_a_probe_that_announces_it() {
+        let probe = FakeProbe::shared(64, |command| standard_reply(command, 64, 4));
+        let mut dap = CmsisDap::new_from_device(CmsisDapDevice::Fake(probe)).unwrap();
+        assert!(matches!(
+            DebugProbe::select_protocol(&mut dap, CJTAG),
+            Err(DebugProbeError::UnsupportedProtocol(CJTAG))
+        ));
+
+        let (mut dap, probe) = cjtag_dap();
+        // The firmware chooses the activation sequence.
+        let short = WireProtocol::CJtag(CjtagActivation::Short);
+        assert!(DebugProbe::select_protocol(&mut dap, short).is_err());
+
+        DebugProbe::select_protocol(&mut dap, CJTAG).unwrap();
+        dap.connect_if_needed().unwrap();
+        assert_eq!(dap.protocol, Some(CJTAG));
+        assert_eq!(dap.jtag_state.tap_state, TapState::TestLogicReset);
+        assert_eq!(follow_cjtag_tap(&probe).0, [3]);
+    }
+
+    #[test]
+    fn a_cjtag_tap_reset_in_a_batch_connects_again() {
+        let (mut dap, probe) = cjtag_dap();
+        DebugProbe::select_protocol(&mut dap, CJTAG).unwrap();
+        dap.connect_if_needed().unwrap();
+
+        let mut batch = JtagBatch::new();
+        batch.enter(TapState::ShiftIr);
+        batch.exchange_no_capture(BitSequence::from_u64(5, 0b00001));
+        batch.enter(TapState::TestLogicReset);
+        batch.enter(TapState::ShiftDr);
+        batch.exchange_no_capture(BitSequence::from_u64(8, 0xA5));
+        batch.enter(TapState::RunTestIdle);
+        JtagProbe::run_batch(&mut dap, &batch).unwrap();
+
+        let (ports, state, clocked_reset) = follow_cjtag_tap(&probe);
+        assert_eq!(ports, [3, 3]);
+        assert_eq!(state, FullTapState::RunTestIdle);
+        assert!(!clocked_reset);
+        assert_eq!(dap.jtag_state.tap_state, TapState::RunTestIdle);
+    }
+
+    #[test]
+    fn a_cjtag_tap_is_parked_after_a_reset() {
+        let (mut dap, probe) = cjtag_dap();
+        DebugProbe::select_protocol(&mut dap, CJTAG).unwrap();
+        dap.connect_if_needed().unwrap();
+
+        let mut batch = JtagBatch::new();
+        batch.enter(TapState::ShiftDr);
+        batch.enter(TapState::TestLogicReset);
+        JtagProbe::run_batch(&mut dap, &batch).unwrap();
+        assert_eq!(dap.jtag_state.tap_state, TapState::TestLogicReset);
+        assert_eq!(follow_cjtag_tap(&probe).1, FullTapState::RunTestIdle);
+
+        // The path out of Test-Logic-Reset also fits where the TAP is.
+        let mut batch = JtagBatch::new();
+        batch.enter(TapState::ShiftDr);
+        batch.enter(TapState::RunTestIdle);
+        JtagProbe::run_batch(&mut dap, &batch).unwrap();
+
+        let (ports, state, clocked_reset) = follow_cjtag_tap(&probe);
+        assert_eq!(ports, [3, 3]);
+        assert_eq!(state, FullTapState::RunTestIdle);
+        assert!(!clocked_reset);
+    }
+
+    #[test]
+    fn the_cjtag_chain_scan_resets_the_tap_by_connecting() {
+        let (mut dap, probe) = cjtag_dap();
+        DebugProbe::select_protocol(&mut dap, CJTAG).unwrap();
+        dap.connect_if_needed().unwrap();
+
+        dap.jtag_ensure_shift_dr().unwrap();
+        assert_eq!(follow_cjtag_tap(&probe).1, FullTapState::ShiftDr);
+        dap.jtag_ensure_shift_ir().unwrap();
+        assert_eq!(follow_cjtag_tap(&probe).1, FullTapState::ShiftIr);
+        dap.jtag_ensure_run_test_idle().unwrap();
+
+        let (ports, state, clocked_reset) = follow_cjtag_tap(&probe);
+        assert_eq!(ports, [3, 3, 3, 3]);
+        assert_eq!(state, FullTapState::RunTestIdle);
+        assert!(!clocked_reset);
+    }
+
+    #[test]
+    fn a_cjtag_probe_is_sent_no_swj_sequence() {
+        let (mut dap, probe) = cjtag_dap();
+        DebugProbe::select_protocol(&mut dap, CJTAG).unwrap();
+        dap.connect_if_needed().unwrap();
+
+        let switch_to_jtag = super::SequenceRequest::new(&[0x3C, 0xE7], 16).unwrap();
+        dap.send_swj_sequences(switch_to_jtag).unwrap();
+
+        let sent = &probe.lock().unwrap().sent;
+        assert!(sent.iter().all(|command| command[0] != 0x12));
+    }
+
+    #[test]
+    fn a_jtag_tap_reset_is_clocked() {
+        let (mut dap, probe) = cjtag_dap();
+        DebugProbe::select_protocol(&mut dap, WireProtocol::Jtag).unwrap();
+        dap.connect_if_needed().unwrap();
+
+        let mut batch = JtagBatch::new();
+        batch.enter(TapState::TestLogicReset);
+        batch.enter(TapState::RunTestIdle);
+        JtagProbe::run_batch(&mut dap, &batch).unwrap();
+
+        let (ports, state, clocked_reset) = follow_cjtag_tap(&probe);
+        assert_eq!(ports, [2]);
+        assert_eq!(state, FullTapState::RunTestIdle);
+        assert!(clocked_reset);
     }
 }

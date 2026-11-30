@@ -146,6 +146,9 @@ pub struct Capabilities {
     pub(crate) swo_streaming_trace_implemented: bool,
     pub(crate) _uart_communication_port_implemented: bool,
     pub(crate) _usb_com_port_implemented: bool,
+    /// Not part of CMSIS-DAP, which reserves this bit. CherryDAP sets it when `DAP_Connect`
+    /// takes the cJTAG port.
+    pub(crate) cjtag_implemented: bool,
 }
 
 impl ParseFromResponse for Capabilities {
@@ -167,6 +170,7 @@ impl ParseFromResponse for Capabilities {
                 } else {
                     false
                 },
+                cjtag_implemented: buffer[0] >= 2 && buffer[2] & (1 << 1) != 0,
             };
 
             Ok(capabilities)
@@ -191,5 +195,19 @@ mod tests {
             packet_size.parse_response(&[0x02, 0x40]),
             Err(SendError::NotEnoughData)
         ));
+    }
+
+    #[test]
+    fn the_cjtag_capability_is_in_the_second_info_byte() {
+        let capabilities = CapabilitiesCommand {};
+        let one_byte = capabilities.parse_response(&[0x01, 0x03]).unwrap();
+        assert!(one_byte.jtag_implemented);
+        assert!(!one_byte.cjtag_implemented);
+
+        let without = capabilities.parse_response(&[0x02, 0x03, 0x01]).unwrap();
+        assert!(!without.cjtag_implemented);
+
+        let with = capabilities.parse_response(&[0x02, 0x03, 0x02]).unwrap();
+        assert!(with.cjtag_implemented);
     }
 }

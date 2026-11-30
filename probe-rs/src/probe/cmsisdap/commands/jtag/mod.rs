@@ -2,7 +2,7 @@ use bitvec::{bitvec, slice::BitSlice, vec::BitVec};
 
 use crate::probe::{
     Batch, BatchExecutionError, DebugProbeError, JtagChainAccess, JtagChainState, JtagOp,
-    JtagProbe, Results,
+    JtagProbe, Results, WireProtocol,
     cmsisdap::{
         CmsisDap,
         commands::jtag::sequence::{Sequence, SequenceRequest},
@@ -51,33 +51,65 @@ impl CmsisDap {
         batch: &Batch<JtagOp, DebugProbeError>,
     ) -> Result<(TapState, Results), BatchExecutionError<DebugProbeError>> {
         let failed = |error| BatchExecutionError::new_from_debug_probe(error, Results::new());
-        let (state, requests) =
-            encode_jtag_batch(self.packet_size - 1, start, batch).map_err(failed)?;
+        let cjtag = self.protocol.is_some_and(WireProtocol::is_cjtag);
+        let (state, parts) =
+            encode_jtag_batch(self.packet_size - 1, start, batch, cjtag).map_err(failed)?;
         let mut captured = BitVec::new();
-        for request in requests {
-            let response = self
-                .send_jtag_sequences(request)
-                .map_err(|error| failed(error.into()))?;
-            captured.extend_from_bitslice(&response);
+        for part in parts {
+            match part {
+                BatchPart::Sequences(request) => {
+                    let response = self
+                        .send_jtag_sequences(request)
+                        .map_err(|error| failed(error.into()))?;
+                    captured.extend_from_bitslice(&response);
+                }
+                BatchPart::CjtagReset => self
+                    .cjtag_activate()
+                    .map_err(|error| failed(error.into()))?,
+            }
         }
         let results = distribute_captures(batch.iter(), &captured, Results::new())?;
         Ok((state, results))
     }
 }
 
+/// One part of a batch on the wire.
+enum BatchPart {
+    /// A `DAP_JTAG_Sequence` request.
+    Sequences(SequenceRequest),
+    /// A TAP reset in cJTAG mode, which activates the target again. See
+    /// [`CmsisDap::cjtag_activate`].
+    CjtagReset,
+}
+
 /// Encodes a batch that starts with the TAP in `start` into `DAP_JTAG_Sequence` requests that
 /// each fit in `packet_size` bytes.
+///
+/// With `cjtag`, a move to Test-Logic-Reset is a [`BatchPart::CjtagReset`] and no TMS path.
+/// The TAP is then parked in Run-Test/Idle, and the clocks that would hold it in
+/// Test-Logic-Reset are dropped.
 fn encode_jtag_batch(
     packet_size: u16,
     start: TapState,
     batch: &Batch<JtagOp, DebugProbeError>,
-) -> Result<(TapState, Vec<SequenceRequest>), DebugProbeError> {
+    cjtag: bool,
+) -> Result<(TapState, Vec<BatchPart>), DebugProbeError> {
     let mut state = start;
     let mut buffer = JtagBuffer::new(packet_size);
     let mut requests = Vec::new();
 
     walk_batch(&mut state, batch, |step| match step {
-        Step::Tms { path, tdi } => {
+        Step::Tms {
+            target: TapState::TestLogicReset,
+            ..
+        } if cjtag => {
+            requests.extend(buffer.take_request()?.map(BatchPart::Sequences));
+            requests.push(BatchPart::CjtagReset);
+            Ok(())
+        }
+        // TMS is high only to hold Test-Logic-Reset, where a cJTAG TAP is parked.
+        Step::Clock { tms: true, .. } if cjtag => Ok(()),
+        Step::Tms { path, tdi, .. } => {
             for (tms, run_length) in tms_runs(path) {
                 let data = BitVec::repeat(tdi, run_length);
                 buffer.push_into(tms, &data, false, &mut requests)?;
@@ -120,7 +152,7 @@ fn encode_jtag_batch(
         }
     })?;
 
-    requests.extend(buffer.take_request()?);
+    requests.extend(buffer.take_request()?.map(BatchPart::Sequences));
     Ok((state, requests))
 }
 
@@ -162,11 +194,11 @@ impl JtagBuffer {
         tms: bool,
         data: &BitSlice,
         tdo_capture: bool,
-        requests: &mut Vec<SequenceRequest>,
+        requests: &mut Vec<BatchPart>,
     ) -> Result<(), DebugProbeError> {
         self.push_sequence(tms, data, tdo_capture)?;
         if self.should_flush() {
-            requests.extend(self.take_request()?);
+            requests.extend(self.take_request()?.map(BatchPart::Sequences));
         }
         Ok(())
     }
@@ -334,8 +366,8 @@ mod tests {
 
 #[cfg(test)]
 mod golden_tests {
-    use super::decoder::decode_requests;
-    use super::encode_jtag_batch;
+    use super::decoder::{decode_request, decode_requests};
+    use super::{BatchPart, encode_jtag_batch};
     use crate::probe::BitSequence;
     use crate::probe::cmsisdap::commands::Request;
     use crate::probe::jtag::golden::{
@@ -343,24 +375,114 @@ mod golden_tests {
         clock_in_every_stable_state, lowering_batch, move_literal, one_tap_params,
         three_tap_params,
     };
-    use crate::probe::jtag::{JtagBatch, TapState};
+    use crate::probe::jtag::{FullTapState, JtagBatch, TapState};
 
     fn collect_cmsis_requests(
         packet_size: u16,
         start: TapState,
         batch: &JtagBatch,
     ) -> (TapState, Vec<Vec<u8>>) {
-        let (state, requests) = encode_jtag_batch(packet_size, start, batch).unwrap();
-        let requests = requests
+        let (state, parts) = encode_jtag_batch(packet_size, start, batch, false).unwrap();
+        let requests = parts
             .iter()
-            .map(|request| {
-                let mut bytes = vec![0u8; usize::from(packet_size)];
-                let length = request.to_bytes(&mut bytes).unwrap();
-                bytes.truncate(length);
-                bytes
+            .map(|part| match part {
+                BatchPart::Sequences(request) => to_bytes(request, packet_size),
+                BatchPart::CjtagReset => panic!("a cJTAG reset outside cJTAG mode"),
             })
             .collect();
         (state, requests)
+    }
+
+    fn to_bytes(request: &impl Request, packet_size: u16) -> Vec<u8> {
+        let mut bytes = vec![0u8; usize::from(packet_size)];
+        let length = request.to_bytes(&mut bytes).unwrap();
+        bytes.truncate(length);
+        bytes
+    }
+
+    /// The parts of a batch in cJTAG mode: the TMS, TDI and capture bits of a request, or
+    /// `None` for a reset.
+    fn cjtag_parts(start: TapState, batch: &JtagBatch) -> Vec<Option<Vec<(bool, bool, bool)>>> {
+        let (_, parts) = encode_jtag_batch(64, start, batch, true).unwrap();
+        parts
+            .iter()
+            .map(|part| match part {
+                BatchPart::Sequences(request) => Some(decode_request(&to_bytes(request, 64))),
+                BatchPart::CjtagReset => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_cjtag_tap_reset_is_an_activation_and_no_tms_path() {
+        const STABLE_STATES: [TapState; 6] = [
+            TapState::TestLogicReset,
+            TapState::RunTestIdle,
+            TapState::ShiftIr,
+            TapState::ShiftDr,
+            TapState::PauseIr,
+            TapState::PauseDr,
+        ];
+
+        for from in STABLE_STATES {
+            let mut batch = JtagBatch::new();
+            batch.enter(TapState::TestLogicReset);
+            assert_eq!(cjtag_parts(from, &batch), [None], "from {from:?}");
+        }
+    }
+
+    #[test]
+    fn a_cjtag_tap_reset_splits_the_batch_around_it() {
+        let mut batch = JtagBatch::new();
+        batch.enter(TapState::ShiftDr);
+        let _handle = batch.exchange(BitSequence::from_u64(4, 0b1010));
+        batch.enter(TapState::TestLogicReset);
+        batch.enter(TapState::ShiftIr);
+
+        let parts = cjtag_parts(TapState::RunTestIdle, &batch);
+        let [Some(before), None, Some(after)] = parts.as_slice() else {
+            panic!("unexpected parts: {parts:?}");
+        };
+
+        // The scan ends with its exit bit. The rest of the path to Test-Logic-Reset is left
+        // to the activation.
+        let tms: Vec<_> = before.iter().map(|(tms, ..)| *tms).collect();
+        assert_eq!(tms, [true, false, false, false, false, false, true]);
+
+        // The TAP is parked in Run-Test/Idle, and the path from Test-Logic-Reset ends in
+        // Shift-IR from there too.
+        let mut state = FullTapState::RunTestIdle;
+        for (tms, ..) in after {
+            state = state.step(*tms);
+        }
+        assert_eq!(state, FullTapState::ShiftIr);
+    }
+
+    #[test]
+    fn clocks_in_a_parked_cjtag_tap_are_dropped() {
+        let mut batch = JtagBatch::new();
+        batch.enter(TapState::TestLogicReset);
+        batch.clock(3);
+        batch.enter(TapState::RunTestIdle);
+        batch.clock(2);
+
+        let parts = cjtag_parts(TapState::RunTestIdle, &batch);
+        assert_eq!(parts, [None, Some(vec![(false, false, false); 3])]);
+    }
+
+    #[test]
+    fn cjtag_moves_that_do_not_reset_the_tap_match_jtag() {
+        let mut batch = JtagBatch::new();
+        batch.enter(TapState::ShiftIr);
+        batch.exchange_no_capture(BitSequence::from_u64(5, 0b10110));
+        batch.enter(TapState::ShiftDr);
+        let _handle = batch.exchange(BitSequence::repeat(true, 41));
+        batch.enter(TapState::RunTestIdle);
+        batch.clock(8);
+
+        let parts = cjtag_parts(TapState::RunTestIdle, &batch);
+        let triples: Vec<_> = parts.into_iter().flat_map(Option::unwrap).collect();
+        assert_eq!(triples, lowering_batch(TapState::RunTestIdle, &batch));
     }
 
     #[test]
